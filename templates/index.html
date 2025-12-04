@@ -1,0 +1,334 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Lidar Point Cloud Visualizer</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: Arial, sans-serif;
+            background: #000;
+            color: #fff;
+            overflow: hidden;
+        }
+        #container {
+            width: 100vw;
+            height: 100vh;
+        }
+        #stats {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            padding: 15px;
+            background: rgba(0, 0, 0, 0.7);
+            border-radius: 5px;
+            font-size: 14px;
+            z-index: 100;
+        }
+        .stat {
+            margin: 5px 0;
+        }
+        #controls {
+            position: absolute;
+            bottom: 10px;
+            left: 10px;
+            padding: 15px;
+            background: rgba(0, 0, 0, 0.7);
+            border-radius: 5px;
+            font-size: 12px;
+            z-index: 100;
+        }
+        .control-item {
+            margin: 5px 0;
+        }
+    </style>
+</head>
+<body>
+    <div id="container"></div>
+    <div id="stats">
+        <div class="stat">Rendered Points: <span id="rendered-count">0</span></div>
+        <div class="stat">Total Buffered: <span id="total-count">0</span></div>
+        <div class="stat">FPS: <span id="fps">0</span></div>
+        <div class="stat">Update Rate: <span id="update-rate">0</span> Hz</div>
+    </div>
+    <div id="controls">
+        <div class="control-item"><strong>Controls:</strong></div>
+        <div class="control-item">Left Mouse: Rotate</div>
+        <div class="control-item">Right Mouse: Pan</div>
+        <div class="control-item">Scroll: Zoom</div>
+        <div class="control-item">R: Reset View</div>
+    </div>
+
+    <script>
+        // Three.js setup
+        let scene, camera, renderer, pointCloud;
+        let positions, colors, opacities;
+        let container = document.getElementById('container');
+        
+        // Performance tracking
+        let lastTime = performance.now();
+        let lastUpdateTime = Date.now();
+        let frameCount = 0;
+        let updateCount = 0;
+        
+        // Camera control variables
+        let isDragging = false;
+        let isPanning = false;
+        let previousMousePosition = { x: 0, y: 0 };
+        let cameraRotation = { x: 0, y: 0 };
+        let cameraPosition = { x: 0, y: -500, z: 300 };
+        let cameraTarget = { x: 0, y: 0, z: 0 };
+        
+        function init() {
+            // Scene
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x000000);
+            
+            // Camera
+            camera = new THREE.PerspectiveCamera(
+                75,
+                window.innerWidth / window.innerHeight,
+                1,
+                100000
+            );
+            camera.position.set(cameraPosition.x, cameraPosition.y, cameraPosition.z);
+            camera.lookAt(cameraTarget.x, cameraTarget.y, cameraTarget.z);
+            
+            // Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            container.appendChild(renderer.domElement);
+            
+            // Add grid helper
+            const gridHelper = new THREE.GridHelper(1000, 20, 0x444444, 0x222222);
+            scene.add(gridHelper);
+            
+            // Add axes helper
+            const axesHelper = new THREE.AxesHelper(500);
+            scene.add(axesHelper);
+            
+            // Initialize point cloud (will be updated with real data)
+            updatePointCloud([]);
+            
+            // Event listeners
+            window.addEventListener('resize', onWindowResize);
+            renderer.domElement.addEventListener('mousedown', onMouseDown);
+            renderer.domElement.addEventListener('mousemove', onMouseMove);
+            renderer.domElement.addEventListener('mouseup', onMouseUp);
+            renderer.domElement.addEventListener('wheel', onMouseWheel);
+            document.addEventListener('keydown', onKeyDown);
+            
+            animate();
+        }
+        
+        function updatePointCloud(points) {
+            // Remove old point cloud
+            if (pointCloud) {
+                scene.remove(pointCloud);
+                pointCloud.geometry.dispose();
+                pointCloud.material.dispose();
+            }
+            
+            if (points.length === 0) {
+                return;
+            }
+            
+            // Create geometry
+            const geometry = new THREE.BufferGeometry();
+            
+            // Prepare arrays
+            positions = new Float32Array(points.length * 3);
+            colors = new Float32Array(points.length * 3);
+            
+            // Find density range for color mapping
+            let minDensity = Infinity;
+            let maxDensity = -Infinity;
+            points.forEach(p => {
+                minDensity = Math.min(minDensity, p.density);
+                maxDensity = Math.max(maxDensity, p.density);
+            });
+            
+            // Fill arrays
+            for (let i = 0; i < points.length; i++) {
+                const point = points[i];
+                
+                // Position
+                positions[i * 3] = point.x;
+                positions[i * 3 + 1] = point.y;
+                positions[i * 3 + 2] = point.z;
+                
+                // Color based on density (blue to red gradient)
+                const normalizedDensity = maxDensity > minDensity 
+                    ? (point.density - minDensity) / (maxDensity - minDensity)
+                    : 0.5;
+                
+                // Viridis-like color map
+                const r = Math.min(1, Math.max(0, 1.5 * normalizedDensity - 0.5));
+                const g = Math.sin(normalizedDensity * Math.PI);
+                const b = Math.min(1, Math.max(0, 1.5 - 1.5 * normalizedDensity));
+                
+                colors[i * 3] = r;
+                colors[i * 3 + 1] = g;
+                colors[i * 3 + 2] = b;
+            }
+            
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            
+            // Material with vertex colors and transparency
+            const material = new THREE.PointsMaterial({
+                size: 3,
+                vertexColors: true,
+                transparent: true,
+                opacity: 0.8,
+                sizeAttenuation: true
+            });
+            
+            // Create point cloud
+            pointCloud = new THREE.Points(geometry, material);
+            scene.add(pointCloud);
+        }
+        
+        function fetchPoints() {
+            fetch('/api/points')
+                .then(response => response.json())
+                .then(data => {
+                    updatePointCloud(data.points);
+                    
+                    document.getElementById('rendered-count').textContent = 
+                        data.count.toLocaleString();
+                    document.getElementById('total-count').textContent = 
+                        data.total_buffered.toLocaleString();
+                    
+                    // Calculate update rate
+                    updateCount++;
+                    const now = Date.now();
+                    if (now - lastUpdateTime >= 1000) {
+                        document.getElementById('update-rate').textContent = 
+                            updateCount.toFixed(1);
+                        updateCount = 0;
+                        lastUpdateTime = now;
+                    }
+                })
+                .catch(error => console.error('Error fetching points:', error));
+        }
+        
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            // Calculate FPS
+            const currentTime = performance.now();
+            frameCount++;
+            if (currentTime >= lastTime + 1000) {
+                document.getElementById('fps').textContent = 
+                    Math.round((frameCount * 1000) / (currentTime - lastTime));
+                frameCount = 0;
+                lastTime = currentTime;
+            }
+            
+            renderer.render(scene, camera);
+        }
+        
+        // Camera controls
+        function onMouseDown(event) {
+            if (event.button === 0) { // Left mouse button
+                isDragging = true;
+            } else if (event.button === 2) { // Right mouse button
+                isPanning = true;
+            }
+            previousMousePosition = { x: event.clientX, y: event.clientY };
+        }
+        
+        function onMouseMove(event) {
+            if (isDragging) {
+                const deltaX = event.clientX - previousMousePosition.x;
+                const deltaY = event.clientY - previousMousePosition.y;
+                
+                cameraRotation.y += deltaX * 0.005;
+                cameraRotation.x += deltaY * 0.005;
+                
+                // Clamp vertical rotation
+                cameraRotation.x = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, cameraRotation.x));
+                
+                updateCameraPosition();
+            } else if (isPanning) {
+                const deltaX = event.clientX - previousMousePosition.x;
+                const deltaY = event.clientY - previousMousePosition.y;
+                
+                const panSpeed = 1;
+                cameraTarget.x -= deltaX * panSpeed;
+                cameraTarget.z += deltaY * panSpeed;
+                
+                updateCameraPosition();
+            }
+            
+            previousMousePosition = { x: event.clientX, y: event.clientY };
+        }
+        
+        function onMouseUp() {
+            isDragging = false;
+            isPanning = false;
+        }
+        
+        function onMouseWheel(event) {
+            event.preventDefault();
+            const zoomSpeed = 0.1;
+            const distance = Math.sqrt(
+                Math.pow(cameraPosition.x - cameraTarget.x, 2) +
+                Math.pow(cameraPosition.y - cameraTarget.y, 2) +
+                Math.pow(cameraPosition.z - cameraTarget.z, 2)
+            );
+            
+            const newDistance = distance * (1 + (event.deltaY > 0 ? zoomSpeed : -zoomSpeed));
+            const scale = newDistance / distance;
+            
+            cameraPosition.x = cameraTarget.x + (cameraPosition.x - cameraTarget.x) * scale;
+            cameraPosition.y = cameraTarget.y + (cameraPosition.y - cameraTarget.y) * scale;
+            cameraPosition.z = cameraTarget.z + (cameraPosition.z - cameraTarget.z) * scale;
+            
+            updateCameraPosition();
+        }
+        
+        function updateCameraPosition() {
+            const distance = Math.sqrt(
+                Math.pow(cameraPosition.x - cameraTarget.x, 2) +
+                Math.pow(cameraPosition.y - cameraTarget.y, 2) +
+                Math.pow(cameraPosition.z - cameraTarget.z, 2)
+            );
+            
+            cameraPosition.x = cameraTarget.x + distance * Math.sin(cameraRotation.y) * Math.cos(cameraRotation.x);
+            cameraPosition.y = cameraTarget.y + distance * Math.cos(cameraRotation.y) * Math.cos(cameraRotation.x);
+            cameraPosition.z = cameraTarget.z + distance * Math.sin(cameraRotation.x);
+            
+            camera.position.set(cameraPosition.x, cameraPosition.y, cameraPosition.z);
+            camera.lookAt(cameraTarget.x, cameraTarget.y, cameraTarget.z);
+        }
+        
+        function onKeyDown(event) {
+            if (event.key === 'r' || event.key === 'R') {
+                // Reset camera
+                cameraRotation = { x: 0, y: 0 };
+                cameraPosition = { x: 0, y: -500, z: 300 };
+                cameraTarget = { x: 0, y: 0, z: 0 };
+                updateCameraPosition();
+            }
+        }
+        
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+        
+        // Prevent context menu on right click
+        document.addEventListener('contextmenu', event => event.preventDefault());
+        
+        // Initialize and start fetching points
+        init();
+        setInterval(fetchPoints, 100); // Update 10 times per second
+    </script>
+</body>
+</html>
